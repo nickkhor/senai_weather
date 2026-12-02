@@ -49,6 +49,11 @@ tbody tr:hover td{filter:brightness(.96)}
 #picker{text-align:center;padding:40px 20px;border:2px dashed #b9c2d6;border-radius:12px;background:#fff;margin:30px 0}
 #picker.drag{border-color:var(--accent);background:#eef4ff}
 .hidden{display:none}
+.banner{display:flex;gap:12px;align-items:center;flex-wrap:wrap;background:#eef4ff;border:1px solid #b9c8ee;border-radius:8px;padding:8px 12px;margin-bottom:10px}
+.banner.hidden{display:none}
+.warn{color:#9a5b00;font-size:12px;white-space:normal;text-align:left}
+#dryres table{width:100%}#dryres th{position:static}#dryres tbody tr{cursor:pointer}#dryres tbody tr:hover td{background:#eef4ff}
+#dryres td:first-child,#dryres th:first-child{position:static}#dryres td,#dryres th{text-align:left}
 .err{color:#b3261e}
 </style>
 </head>
@@ -81,6 +86,18 @@ tbody tr:hover td{filter:brightness(.96)}
 
     <div class="stats" id="stats"></div>
 
+    <div class="card" id="drycard">
+      <h2>Find dry spells (days in a row with no rain)</h2>
+      <div class="controls">
+        <label>No rain for at least (days) <input type="number" id="dryn" min="1" step="1" value="5" style="width:90px"></label>
+        <button id="dryfind">Find</button>
+        <label class="chk"><input type="checkbox" id="drytrace"> Count trace rain as dry</label>
+        <label class="chk"><input type="checkbox" id="drymiss"> Count days with no rain reading as dry</label>
+      </div>
+      <div class="note">Uses the From / To dates above. A dry day has exactly 0.0 mm of rain; trace rain and days with no reading end a spell unless ticked. Click a spell to show its days in the big table below.</div>
+      <div id="dryres"></div>
+    </div>
+
     <div class="card">
       <h2>Daily temperature</h2>
       <div class="legend"><span><i style="background:var(--hot)"></i>Max</span><span><i style="background:#2f8f5b"></i>Average</span><span><i style="background:var(--cool)"></i>Min</span></div>
@@ -99,6 +116,7 @@ tbody tr:hover td{filter:brightness(.96)}
     </div>
 
     <div class="card">
+      <div class="banner hidden" id="spellbanner"><span id="spelltext"></span><button id="spellclear">Show all days</button></div>
       <h2>All daily records <span id="count" style="font-weight:400;color:var(--muted)"></span></h2>
       <div class="tablewrap"><table id="data"></table></div>
       <div class="note" id="note"></div>
@@ -120,6 +138,9 @@ const condColor = c => COND_COLOR[c] || "#eee";
 let DB = null;      // {meta, cols, rows:[objects]}
 let view = [];      // filtered rows (in file order, newest first)
 let sortKey = null, sortDir = 1;
+let spellFilter = null;       // {s,e} dates of the dry spell chosen in the list
+let dryN = null;              // last valid search (days), null = no search yet
+let drySort = {k: "len", dir: -1}, drySpells = [];
 
 const num = v => typeof v === "number" ? v : null;
 const rain = v => typeof v === "number" ? v : 0;      // "Tr" (trace) and missing count as 0 for totals
@@ -153,6 +174,8 @@ function load(j) {
   const cols = j.columns;
   const rows = j.rows.map(r => { const o = {}; cols.forEach((c, i) => o[c] = r[i]); return o; });
   DB = {meta: j, cols, rows, wcols: cols.filter(c => /^UTC_\d\d$/.test(c))};
+  DB.asc = rows.slice().sort((a, b) => a.date < b.date ? -1 : 1);
+  DB.idx = {}; DB.asc.forEach((r, i) => DB.idx[r.date] = i);
   const st = j.station || {};
   $("title").textContent = (st.name || "Weather") + (st.country ? " (" + st.country + ")" : "") + " – weather database";
   $("subtitle").textContent = "WMO " + (st.wmo_id || "?") + " · WIGOS " + (st.wigos_id || "?") + " · " + (st.lat || "") + " " + (st.lon || "") + " · altitude " + (st.altitude_m ?? "?") + " m · " + rows.length + " days · source: Ogimet daily synop summaries (23:00 UTC)";
@@ -174,7 +197,7 @@ function setupControls() {
   $("presets").innerHTML = '<button data-p="all">All</button><button data-p="30">Last 30 days</button><button data-p="90">Last 90 days</button>' + years.map(y => `<button data-p="${y}">${y}</button>`).join("");
   reset();
 }
-function reset() { $("from").value = DB.min; $("to").value = DB.max; $("cond").value = ""; $("rainonly").checked = false; apply(); }
+function reset() { spellFilter = null; dryN = null; drySpells = []; $("dryres").innerHTML = ""; $("dryn").value = 5; $("drytrace").checked = false; $("drymiss").checked = false; $("from").value = DB.min; $("to").value = DB.max; $("cond").value = ""; $("rainonly").checked = false; apply(); }
 $("reset").onclick = () => DB && reset();
 ["from", "to", "cond", "rainonly"].forEach(id => $(id).addEventListener("input", () => DB && apply()));
 $("presets").addEventListener("click", e => {
@@ -190,9 +213,10 @@ function apply() {
   const f = $("from").value || DB.min, t = $("to").value || DB.max, c = $("cond").value, ro = $("rainonly").checked;
   view = DB.rows.filter(r => r.date >= f && r.date <= t
     && (!c || DB.wcols.some(w => r[w] === c))
-    && (!ro || isRainy(r.precip_mm)));
+    && (!ro || isRainy(r.precip_mm))
+    && (!spellFilter || (r.date >= spellFilter.s && r.date <= spellFilter.e)));
   if (sortKey) sortView();
-  renderStats(); renderTemp(); renderRain(); renderCond(); renderMonthly(); renderTable();
+  renderStats(); renderTemp(); renderRain(); renderCond(); renderMonthly(); renderTable(); renderBanner(); renderDry();
 }
 
 /* ---------- stats ---------- */
@@ -308,6 +332,70 @@ $("data").addEventListener("click", e => {
   const th = e.target.closest("th"); if (!th || !DB) return;
   const k = th.dataset.k; sortDir = sortKey === k ? -sortDir : 1; sortKey = k; sortView(); renderTable();
 });
+
+/* ---------- dry spells ---------- */
+const ddmm = d => d.slice(8) + "/" + d.slice(5, 7) + "/" + d.slice(0, 4);
+function findSpells() {
+  const txt = $("dryn").value.trim(), n = parseInt(txt, 10);
+  if (!/^\d+$/.test(txt) || n < 1) { dryN = null; drySpells = []; $("dryres").innerHTML = '<div class="err" style="margin-top:8px">Please type a whole number, 1 or more.</div>'; return; }
+  dryN = n; renderDry();
+}
+function renderDry() {
+  if (dryN == null || !DB) return;
+  const n = dryN, trace = $("drytrace").checked, miss = $("drymiss").checked;
+  const from = $("from").value || DB.min, to = $("to").value || DB.max;
+  const dry = r => !!r && (r.precip_mm === 0 || (trace && r.precip_mm === "Tr") || (miss && r.precip_mm == null));
+  const runs = []; let cur = null, prev = null;
+  for (const r of DB.asc) {
+    if (r.date < from || r.date > to) continue;
+    const contiguous = prev && Date.parse(r.date) - Date.parse(prev.date) === 864e5;
+    if (cur && !(dry(r) && contiguous)) { runs.push(cur); cur = null; }
+    if (dry(r)) { if (cur) { cur.e = r.date; cur.len++; } else cur = {s: r.date, e: r.date, len: 1}; }
+    prev = r;
+  }
+  if (cur) runs.push(cur);
+  const longest = runs.reduce((m, r) => !m || r.len > m.len ? r : m, null);
+  drySpells = runs.filter(r => r.len >= n);
+  for (const sp of drySpells) {                      // warnings about what lies just outside the spell
+    const notes = [], b = DB.asc[DB.idx[sp.s] - 1], a = DB.asc[DB.idx[sp.e] + 1];
+    const edge = (x, side) => {
+      if (!x) notes.push("data " + (side === "b" ? "starts" : "ends") + " here, the spell may be longer");
+      else if (dry(x)) notes.push("may be longer: continues outside the selected dates");
+      else if (x.precip_mm == null) notes.push("next to a day with no rain reading");
+    };
+    edge(b, "b"); edge(a, "a"); sp.notes = [...new Set(notes)].join("; ");
+  }
+  const el = $("dryres");
+  if (!drySpells.length) {
+    el.innerHTML = `<div class="note" style="margin-top:8px"><b>No spell of ${n} or more days</b> with no rain in ${ddmm(from)} to ${ddmm(to)}.` + (longest ? ` The longest dry spell there is ${longest.len} day${longest.len > 1 ? "s" : ""} (${ddmm(longest.s)} to ${ddmm(longest.e)}).` : "") + "</div>";
+    return;
+  }
+  const total = drySpells.reduce((s, r) => s + r.len, 0), best = drySpells.reduce((m, r) => r.len > m.len ? r : m);
+  const k = drySort.k, d = drySort.dir;
+  drySpells.sort((x, y) => k === "len" ? (x.len - y.len) * d || (x.s < y.s ? 1 : -1) : (x.s < y.s ? -1 : 1) * d);
+  const arrow = key => drySort.k === key ? (drySort.dir > 0 ? " ▲" : " ▼") : "";
+  el.innerHTML = `<div style="margin:10px 0 6px"><b>${drySpells.length}</b> spell${drySpells.length > 1 ? "s" : ""} of at least ${n} days with no rain (${total} days in total). Longest: <b>${best.len} days</b>, ${ddmm(best.s)} to ${ddmm(best.e)}.</div>` +
+    '<div class="tablewrap" style="max-height:340px"><table><thead><tr><th data-ds="date">From' + arrow("date") + '</th><th>To</th><th data-ds="len">Days' + arrow("len") + '</th><th>Notes</th></tr></thead><tbody>' +
+    drySpells.map((r, i) => `<tr data-i="${i}" title="Click to show these days in the table below"><td>${ddmm(r.s)}</td><td>${ddmm(r.e)}</td><td><b>${r.len}</b></td><td class="warn">${esc(r.notes || "")}</td></tr>`).join("") + "</tbody></table></div>";
+}
+function renderBanner() {
+  const b = $("spellbanner");
+  if (!spellFilter) { b.classList.add("hidden"); return; }
+  const len = (Date.parse(spellFilter.e) - Date.parse(spellFilter.s)) / 864e5 + 1;
+  $("spelltext").textContent = `Showing only the dry spell ${ddmm(spellFilter.s)} to ${ddmm(spellFilter.e)} (${len} days). Other filters still apply.`;
+  b.classList.remove("hidden");
+}
+$("dryfind").onclick = findSpells;
+$("dryn").addEventListener("keydown", e => { if (e.key === "Enter") findSpells(); });
+["drytrace", "drymiss"].forEach(id => $(id).addEventListener("input", () => renderDry()));
+$("dryres").addEventListener("click", e => {
+  const th = e.target.closest("th[data-ds]");
+  if (th) { const k = th.dataset.ds; drySort = {k, dir: drySort.k === k ? -drySort.dir : (k === "len" ? -1 : -1)}; renderDry(); return; }
+  const tr = e.target.closest("tr[data-i]"); if (!tr) return;
+  const sp = drySpells[+tr.dataset.i]; spellFilter = {s: sp.s, e: sp.e}; apply();
+  $("data").scrollIntoView({behavior: "smooth", block: "start"});
+});
+$("spellclear").onclick = () => { spellFilter = null; apply(); };
 
 init();
 </script>
